@@ -1564,6 +1564,12 @@ bool GowinImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
             child_loc.z = mult_loc.z + child->constr_z;
         } else {
             child_loc = gwu.get_dsp_next_in_chain(mult_loc, child->type);
+            // a PADD18 with SOREG=1 only exists in pair 1 (slot 1): skip the free slot 0 of this macro
+            // (dsp_valid() rejects pair 0 for SOREG=1, so without the skip such a chain cannot be placed)
+            if (child->type == id_PADD18 && child->params.count(id_SOREG) &&
+                child->params.at(id_SOREG).as_int64() == 1 && gwu.get_dsp_18_idx(child_loc.z) == 0) {
+                child_loc.z += 4;
+            }
             mult_loc = child_loc;
         }
 
