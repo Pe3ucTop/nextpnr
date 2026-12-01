@@ -42,6 +42,69 @@ void GowinPacker::pack_dsp(void)
     std::vector<CellInfo *> dsp_heads;
     std::vector<IdString> cells_to_remove;
 
+    // ---------------------------------------------------------------
+    // Shift/cascade buses (SI/SBI/SIA/SIB and their SO/SBO/SOA/SOB sources) are dedicated wires between
+    // neighbouring DSP macros, the fabric cannot drive or read them. The vendor tool accepts a design in
+    // which the fabric is connected to such a port and simply ignores that connection (measured on
+    // hardware: ms_madd_n6_brk behaves exactly like the unbroken chain). Do the same: drop the fabric side
+    // of those buses (with a warning) so that the chain logic below only sees DSP <-> DSP links.
+    // ---------------------------------------------------------------
+    {
+        NetInfo *vss = ctx->nets.at(ctx->id("$PACKER_GND")).get();
+        NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC")).get();
+        struct Bus
+        {
+            const char *prefix;
+            int width;
+            bool input;
+        };
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (!ci->type.in(id_PADD18, id_MULT18X18, id_MULTADDALU18X18)) {
+                continue;
+            }
+            std::vector<Bus> buses;
+            if (ci->type == id_PADD18) {
+                buses = {{"SI", 18, true}, {"SBI", 18, true}, {"SO", 18, false}, {"SBO", 18, false}};
+            } else {
+                buses = {{"SIA", 18, true}, {"SIB", 18, true}, {"SOA", 18, false}, {"SOB", 18, false}};
+            }
+            for (auto &bus : buses) {
+                int dropped = 0;
+                for (int i = 0; i < bus.width; ++i) {
+                    IdString port = ctx->idf("%s[%d]", bus.prefix, i);
+                    NetInfo *n = ci->getPort(port);
+                    if (n == nullptr || n == vss || n == vcc) {
+                        continue;
+                    }
+                    if (bus.input) {
+                        if (n->driver.cell != nullptr && !is_dsp(n->driver.cell)) {
+                            ci->disconnectPort(port);
+                            ++dropped;
+                        }
+                    } else {
+                        std::vector<PortRef> fabric_users;
+                        for (auto &u : n->users) {
+                            if (!is_dsp(u.cell)) {
+                                fabric_users.push_back(u);
+                            }
+                        }
+                        for (auto &u : fabric_users) {
+                            u.cell->disconnectPort(u.port);
+                            u.cell->connectPort(u.port, vss); // keep the fabric cell's input driven
+                            ++dropped;
+                        }
+                    }
+                }
+                if (dropped) {
+                    log_warning("%s: %d fabric connection(s) of the dedicated chain bus %s are ignored (as the "
+                                "vendor tool does).\n",
+                                ctx->nameOf(ci), dropped, bus.prefix);
+                }
+            }
+        }
+    }
+
     auto process_dsp_cell = [&](CellInfo *ci) {
         if (ctx->verbose) {
             log_info(" pack %s %s\n", ci->type.c_str(ctx), ctx->nameOf(ci));
