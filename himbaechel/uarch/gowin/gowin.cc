@@ -260,6 +260,30 @@ void GowinImpl::adjust_dsp_pin_mapping(void)
     if (gwu.has_5A_DSP()) {
         return;
     }
+    // The Gowin IDE routes RESET to RSTIN1 for every register of a
+    // MULTALU18X18 with ACCLOAD_REG set and leaves the ALUSEL register on the
+    // unused RSTIN0, so RESET never clears ALUSEL.  Emulate this: in a DSP
+    // that holds such a cell all RESET nets are shifted by one pin (if there
+    // is room), the packer then keeps ALUSEL on RSTIN0.
+    // (the same holds for MULTADDALU18X18: its ALUSEL registers are not reset by RESET in the vendor model)
+    auto accload_param = [&](CellInfo *c, const char *name) {
+        return c->params.count(ctx->id(name)) && c->params.at(ctx->id(name)).as_int64() != 0;
+    };
+    pool<BelId> reset_shift_dsps;
+    for (auto b2c : dsp_bel2cell) {
+        CellInfo *ci = b2c.second;
+        if (ci->type != id_MULTALU18X18 && ci->type != id_MULTADDALU18X18) {
+            continue;
+        }
+        if (!accload_param(ci, "ACCLOAD_REG0") && !accload_param(ci, "ACCLOAD_REG1")) {
+            continue;
+        }
+        Loc loc = ctx->getBelLocation(b2c.first);
+        BelId dsp = ctx->getBelByLocation(Loc(loc.x, loc.y, BelZ::DSP_Z));
+        if (dsp_info.at(dsp).reset.size() < 4) {
+            reset_shift_dsps.insert(dsp);
+        }
+    }
     for (auto b2c : dsp_bel2cell) {
         BelId bel = b2c.first;
         Loc loc = ctx->getBelLocation(bel);
@@ -267,8 +291,8 @@ void GowinImpl::adjust_dsp_pin_mapping(void)
         const auto dsp_data = fast_cell_info.at(ci->flat_index);
 
         auto set_cell_bel_pin = [&](dict<IdString, int> nets, IdString pin, IdString net_name, const char *fmt,
-                                    const char *fmt_double = nullptr) {
-            int i = 0;
+                                    const char *fmt_double = nullptr, int shift = 0) {
+            int i = shift;
             for (auto net_cnt : nets) {
                 if (net_cnt.first == net_name) {
                     break;
@@ -287,8 +311,22 @@ void GowinImpl::adjust_dsp_pin_mapping(void)
 
         if (dsp_data.dsp_reset != nullptr) {
             BelId dsp = ctx->getBelByLocation(Loc(loc.x, loc.y, BelZ::DSP_Z));
+            if (reset_shift_dsps.count(dsp) && (ci->type == id_MULTALU18X18 || ci->type == id_MULTADDALU18X18) &&
+                (accload_param(ci, "ACCLOAD_REG0") || accload_param(ci, "ACCLOAD_REG1"))) {
+                // tell the packer that the ALUSEL registers sit on the (GND tied) RSTIN0
+                ci->setAttr(ctx->id("ALUSEL_RSTIN0"), 1);
+                // Tie the unused RSTIN0 (ALUSEL reset) to GND, otherwise the
+                // floating pin keeps ALUSEL in reset.
+                IdString gnd_port = ctx->id("RESET_ALUSEL");
+                if (!ci->ports.count(gnd_port)) {
+                    ci->addInput(gnd_port);
+                }
+                ci->connectPort(gnd_port, ctx->nets.at(ctx->id("$PACKER_GND")).get());
+                ci->cell_bel_pins[gnd_port].clear();
+                ci->cell_bel_pins[gnd_port].push_back(ctx->id("RESET0"));
+            }
             set_cell_bel_pin(dsp_info.at(dsp).reset, id_RESET, dsp_data.dsp_reset->name, "RESET%d",
-                             ci->type == id_MULT36X36 ? "RESET%d%d" : nullptr);
+                             ci->type == id_MULT36X36 ? "RESET%d%d" : nullptr, reset_shift_dsps.count(dsp) ? 1 : 0);
         }
         if (dsp_data.dsp_ce != nullptr) {
             BelId dsp = ctx->getBelByLocation(Loc(loc.x, loc.y, gwu.get_dsp_macro(loc.z)));
