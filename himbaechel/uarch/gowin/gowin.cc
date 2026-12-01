@@ -1255,6 +1255,40 @@ bool GowinImpl::dsp_valid(Loc l, IdString bel_type, bool explain_invalid) const
         }
     }
 
+    // PADD18/PADD9 whose DOUT goes to the fabric cannot share a macro with a MULTADDALU/MULTALU/ALU54D:
+    // their output pins are the same physical wires (router: "two nets with same source wire").
+    // Measured: the vendor tool puts such a PADD in another macro/column. A PADD18 packed into the MULT
+    // macro (PADD_TO_MULT) has no fabric DOUT and is fine.
+    {
+        auto big_mult = [](const CellInfo *c) {
+            return c->type.in(id_MULTADDALU18X18, id_MULTALU18X18, id_MULTALU36X18, id_ALU54D);
+        };
+        auto fabric_padd = [&](const CellInfo *c) {
+            return c->type.in(id_PADD18, id_PADD9) && !c->attrs.count(ctx->id("PADD_TO_MULT"));
+        };
+        int macro = gwu.get_dsp_macro(l.z);
+        bool a_big = big_mult(dsp), a_padd = fabric_padd(dsp);
+        if (a_big || a_padd) {
+            for (auto &b2c : dsp_bel2cell) {
+                const CellInfo *other = b2c.second;
+                if (other == nullptr || other == dsp) {
+                    continue;
+                }
+                Loc ol = ctx->getBelLocation(b2c.first);
+                if (ol.x != l.x || ol.y != l.y || gwu.get_dsp_macro(ol.z) != macro) {
+                    continue;
+                }
+                if ((a_big && fabric_padd(other)) || (a_padd && big_mult(other))) {
+                    if (explain_invalid) {
+                        log_nonfatal_error("A PADD with fabric output cannot share a DSP macro with a MULTADDALU "
+                                           "(output wires overlap).\n");
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
     // check for shift out register - there is only one for macro
     if (dsp_data.dsp_soa_reg) {
         if (l.z == BelZ::MULT18X18_0_0_Z || l.z == BelZ::MULT18X18_1_0_Z || l.z == BelZ::MULT9X9_0_0_Z ||
