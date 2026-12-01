@@ -1523,7 +1523,9 @@ bool GowinImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
     for (auto child : root_ci->constr_children) {
         Loc child_loc;
         child_loc.y = root_loc.y;
-        if (child->type == id_DUMMY_CELL) {
+        // a PADD18 packed with its MULTADDALU18X18 (PADD_TO_MULT) is placed by its offset inside the macro,
+        // it is not a member of a shift/cascade chain
+        if (child->type == id_DUMMY_CELL || child->attrs.count(ctx->id("PADD_TO_MULT"))) {
             child_loc.x = mult_loc.x + child->constr_x;
             child_loc.z = mult_loc.z + child->constr_z;
         } else {

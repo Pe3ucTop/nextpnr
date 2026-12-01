@@ -43,6 +43,89 @@ void GowinPacker::pack_dsp(void)
     std::vector<IdString> cells_to_remove;
 
     // ---------------------------------------------------------------
+    // PADD18 -> MULTADDALU18X18 packing (UG287 5.3, measured with the vendor tool):
+    // when the multiplier A input of a MULTADDALU18X18 (MODE 1/2) is driven by the
+    // DOUT of a PADD18, the connection is internal to the DSP macro. The PADD18 sits
+    // in slot idx of the same macro and the multiplier "B" operand does NOT use the
+    // B pins (shared with the pre-adder inputs) but the C bus:
+    //   B0[i] -> C[i], B1[i] -> C[27 + i]   (i = 0..17)
+    // ---------------------------------------------------------------
+    struct PaddPack
+    {
+        IdString mult;
+        int idx;
+    };
+    dict<IdString, PaddPack> padd_packed;     // PADD18 name -> macro
+    dict<IdString, std::set<int>> mult_c_used; // MULTADDALU name -> C bits in use
+    {
+        NetInfo *vss = ctx->nets.at(ctx->id("$PACKER_GND")).get();
+        NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC")).get();
+        auto is_const_or_open = [&](NetInfo *n) { return n == nullptr || n == vss || n == vcc; };
+        auto no_users = [&](NetInfo *n) { return n == nullptr || n->users.entries() == 0; };
+        for (auto &cell : ctx->cells) {
+            CellInfo *m = cell.second.get();
+            if (m->type != id_MULTADDALU18X18) {
+                continue;
+            }
+            int mode = m->params.count(id_MULTADDALU18X18_MODE) ? m->params.at(id_MULTADDALU18X18_MODE).as_int64() : 0;
+            if (mode == 0) { // C bus is the ALU addend in MODE 0
+                continue;
+            }
+            for (int idx = 0; idx < 2; ++idx) {
+                CellInfo *p = nullptr;
+                bool ok = true;
+                for (int i = 0; i < 18 && ok; ++i) {
+                    NetInfo *n = m->getPort(ctx->idf("A%d[%d]", idx, i));
+                    if (n == nullptr || n->driver.cell == nullptr || n->driver.cell->type != id_PADD18 ||
+                        n->driver.port != ctx->idf("DOUT[%d]", i) || n->users.entries() != 1) {
+                        ok = false;
+                    } else if (p == nullptr) {
+                        p = n->driver.cell;
+                    } else if (p != n->driver.cell) {
+                        ok = false;
+                    }
+                }
+                if (!ok || p == nullptr || padd_packed.count(p->name)) {
+                    continue;
+                }
+                // the PADD must not use any shift chain and ASEL must be 0 (UG287 5.3)
+                if (!is_const_or_open(p->getPort(id_ASEL)) || p->getPort(id_ASEL) == vcc) {
+                    continue;
+                }
+                for (int i = 0; i < 18 && ok; ++i) {
+                    ok = is_const_or_open(p->getPort(ctx->idf("SI[%d]", i))) &&
+                         is_const_or_open(p->getPort(ctx->idf("SBI[%d]", i))) &&
+                         no_users(p->getPort(ctx->idf("SO[%d]", i))) && no_users(p->getPort(ctx->idf("SBO[%d]", i)));
+                }
+                // the multiplier must not take its A operand from the shift chain either
+                NetInfo *asel = m->getPort(ctx->idf("ASEL[%d]", idx));
+                if (!ok || (asel != nullptr && asel != vss)) {
+                    continue;
+                }
+                if (ctx->verbose) {
+                    log_info(" pack PADD18 %s into the macro of %s (slot %d)\n", ctx->nameOf(p), ctx->nameOf(m), idx);
+                }
+                // internal PADD->MULT connection
+                for (int i = 0; i < 18; ++i) {
+                    m->disconnectPort(ctx->idf("A%d[%d]", idx, i));
+                    p->disconnectPort(ctx->idf("DOUT[%d]", i));
+                    // multiplier B operand -> C bus
+                    IdString bport = ctx->idf("B%d[%d]", idx, i);
+                    IdString cport = ctx->idf("C[%d]", i + 27 * idx);
+                    NetInfo *bn = m->getPort(bport);
+                    m->disconnectPort(bport);
+                    m->disconnectPort(cport);
+                    if (bn != nullptr) {
+                        m->connectPort(cport, bn);
+                    }
+                    mult_c_used[m->name].insert(i + 27 * idx);
+                }
+                padd_packed[p->name] = PaddPack{m->name, idx};
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------
     // Shift/cascade buses (SI/SBI/SIA/SIB and their SO/SBO/SOA/SOB sources) are dedicated wires between
     // neighbouring DSP macros, the fabric cannot drive or read them. The vendor tool accepts a design in
     // which the fabric is connected to such a port and simply ignores that connection (measured on
@@ -180,15 +263,48 @@ void GowinPacker::pack_dsp(void)
             ci->addInput(ctx->id("ADDSUB"));
             ci->connectPort(ctx->id("ADDSUB"), ctx->nets.at(add_sub_net).get());
 
-            // XXX form C as 1
-            ci->addInput(ctx->id("C0"));
-            ci->connectPort(ctx->id("C0"), ctx->nets.at(ctx->id("$PACKER_VCC")).get());
-            for (int i = 1; i < 18; ++i) {
-                ci->addInput(ctx->idf("C%d", i));
-                ci->connectPort(ctx->idf("C%d", i), ctx->nets.at(ctx->id("$PACKER_GND")).get());
+            auto packed_it = padd_packed.find(ci->name);
+            bool packed = packed_it != padd_packed.end();
+            // XXX form C as 1 (not for a PADD18 packed with its multiplier: C belongs to the multiplier B operand)
+            if (!packed) {
+                ci->addInput(ctx->id("C0"));
+                ci->connectPort(ctx->id("C0"), ctx->nets.at(ctx->id("$PACKER_VCC")).get());
+                for (int i = 1; i < 18; ++i) {
+                    ci->addInput(ctx->idf("C%d", i));
+                    ci->connectPort(ctx->idf("C%d", i), ctx->nets.at(ctx->id("$PACKER_GND")).get());
+                }
+            } else {
+                ci->setAttr(ctx->id("PADD_TO_MULT"), 1);
             }
             //
             // add padd9s and mult9s as a children
+            if (packed) {
+                // member of the macro cluster of the MULTADDALU18X18, slot PADD18_0_<idx>
+                ci->cluster = packed_it->second.mult;
+                ci->constr_abs_z = false;
+                ci->constr_x = 0;
+                ci->constr_y = 0;
+                ci->constr_z = BelZ::PADD18_0_0_Z - BelZ::MULTADDALU18X18_0_Z + 4 * packed_it->second.idx;
+                for (int i = 0; i < 2; ++i) {
+                    IdString padd_name = gwu.create_aux_name(ci->name, i * 2);
+                    std::unique_ptr<CellInfo> padd_cell = gwu.create_cell(padd_name, id_DUMMY_CELL);
+                    new_cells.push_back(std::move(padd_cell));
+                    CellInfo *padd_ci = new_cells.back().get();
+                    padd_ci->cluster = packed_it->second.mult;
+                    padd_ci->constr_abs_z = false;
+                    padd_ci->constr_x = 0;
+                    padd_ci->constr_y = 0;
+                    padd_ci->constr_z = BelZ::PADD9_0_0_Z - BelZ::MULTADDALU18X18_0_Z + 4 * packed_it->second.idx + i;
+                }
+                // not a chain head, nothing else to do for the shift ports
+                for (int i = 0; i < 18; ++i) {
+                    ci->disconnectPort(ctx->idf("SI%d", i));
+                    ci->disconnectPort(ctx->idf("SBO%d", i));
+                    ci->disconnectPort(ctx->idf("SO%d", i));
+                    ci->disconnectPort(ctx->idf("SBI%d", i));
+                }
+                break;
+            }
             ci->cluster = ci->name;
             ci->constr_abs_z = false;
             ci->constr_x = 0;
@@ -775,7 +891,8 @@ void GowinPacker::pack_dsp(void)
                     ci->renamePort(ctx->idf("A1[%d]", i), ctx->idf("A%d1", i));
                     ci->renamePort(ctx->idf("B1[%d]", i), ctx->idf("B%d1", i));
                 }
-                if (multaddalu18x18_mode == 0) {
+                bool c_used = mult_c_used.count(ci->name) && mult_c_used.at(ci->name).count(i);
+                if (multaddalu18x18_mode == 0 || c_used) {
                     ci->renamePort(ctx->idf("C[%d]", i), ctx->idf("C%d", i));
                 } else {
                     ci->disconnectPort(ctx->idf("C[%d]", i));
@@ -811,21 +928,28 @@ void GowinPacker::pack_dsp(void)
             ci->constr_z = 0;
             ci->constr_children.clear();
 
-            // Both 18x18 multipliers of the macro are in use, so every 9x9 and
-            // padd9 of the macro is taken (as for ALU54D), not just the first
-            // half's: with only two blocked a MULT18X18 could be placed on the
-            // macro's second half and share this cell's operand wires.
+            // Both 18x18 multipliers of the macro are in use, so every 9x9 and padd9 of the macro is
+            // taken (as for ALU54D). A PADD18 packed into slot s brings its own PADD9 children for
+            // that half, so the padd9 dummies are created only for the halves without a packed PADD18.
+            bool padd_packed_slot[2] = {false, false};
+            if (mult_c_used.count(ci->name)) {
+                // slot idx owns the C bits 27 * idx .. 27 * idx + 17
+                padd_packed_slot[0] = mult_c_used.at(ci->name).count(0) != 0;
+                padd_packed_slot[1] = mult_c_used.at(ci->name).count(27) != 0;
+            }
             for (int i = 0; i < 4; ++i) {
-                IdString padd_name = gwu.create_aux_name(ci->name, i * 2);
-                std::unique_ptr<CellInfo> padd_cell = gwu.create_cell(padd_name, id_DUMMY_CELL);
-                new_cells.push_back(std::move(padd_cell));
-                CellInfo *padd_ci = new_cells.back().get();
+                if (!padd_packed_slot[i / 2]) {
+                    IdString padd_name = gwu.create_aux_name(ci->name, i * 2);
+                    std::unique_ptr<CellInfo> padd_cell = gwu.create_cell(padd_name, id_DUMMY_CELL);
+                    new_cells.push_back(std::move(padd_cell));
+                    CellInfo *padd_ci = new_cells.back().get();
 
-                padd_ci->cluster = ci->name;
-                padd_ci->constr_abs_z = false;
-                padd_ci->constr_x = 0;
-                padd_ci->constr_y = 0;
-                padd_ci->constr_z = BelZ::PADD9_0_0_Z - BelZ::MULTADDALU18X18_0_Z + 4 * (i / 2) + (i % 2);
+                    padd_ci->cluster = ci->name;
+                    padd_ci->constr_abs_z = false;
+                    padd_ci->constr_x = 0;
+                    padd_ci->constr_y = 0;
+                    padd_ci->constr_z = BelZ::PADD9_0_0_Z - BelZ::MULTADDALU18X18_0_Z + 4 * (i / 2) + (i % 2);
+                }
 
                 IdString mult_name = gwu.create_aux_name(ci->name, i * 2 + 1);
                 std::unique_ptr<CellInfo> mult_cell = gwu.create_cell(mult_name, id_DUMMY_CELL);
@@ -950,6 +1074,12 @@ void GowinPacker::pack_dsp(void)
 
     for (auto cell : cells_to_remove) {
         ctx->cells.erase(cell);
+    }
+
+    // PADD18 cells packed with their multiplier become members of the multiplier's macro cluster
+    for (auto &pk : padd_packed) {
+        CellInfo *pc = ctx->cells.at(pk.first).get();
+        ctx->cells.at(pk.second.mult).get()->constr_children.push_back(pc);
     }
 
     // add new cells
