@@ -1340,6 +1340,19 @@ void GowinImpl::prePlace()
             fast_logic_cell.at(loc.x, loc.y).resize(37);
         }
     }
+    // The placers bind every cell with a BEL attribute on its own (HeAP place_constraints), also a cell that is
+    // only a member of a DSP cluster (a chain element or a PADD18 packed into its MULTADDALU18X18). Such a cell
+    // would leave its cluster and the chain would be cut without any error. Only the cluster root may carry BEL.
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (!is_dsp(ci) || ci->cluster == ClusterId() || ci->cluster == ci->name || !ci->attrs.count(id_BEL)) {
+            continue;
+        }
+        CellInfo *root = ctx->cells.at(ci->cluster).get();
+        log_error("BEL attribute '%s' on DSP cell '%s', which is placed together with DSP cell '%s' (DSP chain or "
+                  "packed DSP macro). Only '%s' may have a BEL attribute.\n",
+                  ci->attrs.at(id_BEL).as_string().c_str(), ctx->nameOf(ci), ctx->nameOf(root), ctx->nameOf(root));
+    }
     report_dsp_chains();
     prepack_dsp_chains();
 }
