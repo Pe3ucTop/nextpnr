@@ -1330,5 +1330,40 @@ void GowinPacker::pack_dsp(void)
         } break;
         }
     }
+
+    // DSP_ROW: the attribute may be set on any cell of a chain (the user does not know which one the packer makes
+    // the head), the placer reads it on the cluster root. Move it to the root, all cells of a chain must agree.
+    {
+        IdString id_dsp_row = ctx->id("DSP_ROW");
+        for (auto &cell : ctx->cells) {
+            CellInfo *root = cell.second.get();
+            if (root->cluster != root->name || root->constr_children.empty()) {
+                continue;
+            }
+            auto row_of = [&](const CellInfo *c) -> int64_t {
+                auto it = c->attrs.find(id_dsp_row);
+                if (it == c->attrs.end()) {
+                    return -1;
+                }
+                return it->second.is_string ? std::strtoll(it->second.as_string().c_str(), nullptr, 0)
+                                            : it->second.as_int64();
+            };
+            int64_t row = row_of(root);
+            for (auto child : root->constr_children) {
+                int64_t r = row_of(child);
+                if (r < 0) {
+                    continue;
+                }
+                if (row >= 0 && r != row) {
+                    log_error("DSP_ROW conflict inside the DSP chain headed by %s: %s asks for %d, the chain for %d.\n",
+                              ctx->nameOf(root), ctx->nameOf(child), int(r), int(row));
+                }
+                row = r;
+            }
+            if (row >= 0 && !root->attrs.count(id_dsp_row)) {
+                root->setAttr(id_dsp_row, Property(row, 32));
+            }
+        }
+    }
 }
 NEXTPNR_NAMESPACE_END

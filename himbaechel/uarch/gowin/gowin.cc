@@ -119,6 +119,9 @@ struct GowinImpl : HimbaechelAPI
     // bel placement validation
     bool slice_valid(int x, int y, int z) const;
     bool dsp_valid(Loc l, IdString bel_type, bool explain_invalid) const;
+    // DSP_ROW attribute: restrict a DSP cell / DSP chain to one DSP row (0 = first row in the order of the tile Y)
+    std::vector<int> dsp_rows; // sorted Y of the DSP rows of the device
+    bool dsp_row_ok(const CellInfo *ci, int y) const;
     bool hclk_valid(BelId bel, IdString bel_type) const;
 
     array2d<std::vector<CellInfo *>> fast_logic_cell;
@@ -891,6 +894,16 @@ void GowinImpl::prePlace()
     place_constrained_hclk_cells();
     ctx->assignArchInfo();
     assign_cell_info();
+    {
+        std::set<int> rows;
+        for (auto bel : ctx->getBels()) {
+            Loc loc = ctx->getBelLocation(bel);
+            if (loc.z == BelZ::DSP_Z) {
+                rows.insert(loc.y);
+            }
+        }
+        dsp_rows.assign(rows.begin(), rows.end());
+    }
     fast_logic_cell.reset(ctx->getGridDimX(), ctx->getGridDimY());
     for (auto bel : ctx->getBels()) {
         if (ctx->getBelType(bel) == id_LUT4) {
@@ -1277,11 +1290,32 @@ inline bool incompatible_ffs(const CellInfo *ff, const CellInfo *adj_ff)
             (ff->type == id_DFFNE && adj_ff->type != id_DFFNE));
 }
 
+// The DSP_ROW attribute (an integer, set on any cell of a DSP chain: the packer moves it to the head of the chain)
+// forces the cell, or the whole chain, into one DSP row: the value is the index of the row (0 = the row with the
+// smallest tile Y; GW2A-18C: 0 -> Y=18, 1 -> Y=36) or, if it is not an index, the tile Y of the row.
+bool GowinImpl::dsp_row_ok(const CellInfo *ci, int y) const
+{
+    auto it = ci->attrs.find(ctx->id("DSP_ROW"));
+    if (it == ci->attrs.end() || dsp_rows.empty()) {
+        return true;
+    }
+    int64_t v = it->second.is_string ? std::strtoll(it->second.as_string().c_str(), nullptr, 0) : it->second.as_int64();
+    int row_y = (v >= 0 && v < int64_t(dsp_rows.size())) ? dsp_rows.at(v) : int(v);
+    return y == row_y;
+}
+
 // placement validation
 bool GowinImpl::dsp_valid(Loc l, IdString bel_type, bool explain_invalid) const
 {
     const CellInfo *dsp = ctx->getBoundBelCell(ctx->getBelByLocation(l));
     const auto &dsp_data = fast_cell_info.at(dsp->flat_index);
+
+    if (!dsp_row_ok(dsp, l.y)) {
+        if (explain_invalid) {
+            log_nonfatal_error("The DSP_ROW attribute of the cell does not allow row Y=%d.\n", l.y);
+        }
+        return false;
+    }
 
     BelId dsp_macro_bel = ctx->getBelByLocation(Loc(l.x, l.y, gwu.get_dsp_macro(l.z)));
     if (dsp_info.count(dsp_macro_bel)) {
@@ -1578,6 +1612,10 @@ bool GowinImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
 
     NPNR_ASSERT(root_bel != BelId());
     if (!isValidBelForCellType(root_ci->type, root_bel)) {
+        return false;
+    }
+    // the chain stays in the row of its root: DSP_ROW of the head selects the row
+    if (!dsp_row_ok(root_ci, ctx->getBelLocation(root_bel).y)) {
         return false;
     }
 
