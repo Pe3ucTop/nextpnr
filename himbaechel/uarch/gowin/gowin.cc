@@ -117,6 +117,10 @@ struct GowinImpl : HimbaechelAPI
 
     // Deterministic placement of the DSP chains (see prepack_dsp_chains())
     void prepack_dsp_chains();
+
+    // Log: DSP chains before placement (and whether they can fit the DSP rows at all), DSP rows after placement
+    void report_dsp_chains() const;
+    void report_dsp_rows() const;
     void place_5a_hclks(void);
 
     // bel placement validation
@@ -1086,6 +1090,187 @@ void GowinImpl::prepack_dsp_chains()
     }
 }
 
+// Diagnostics for DSP chains. A chain is a placement cluster (head + constr_children); it runs along one DSP row,
+// so the number of macros of the longest chain and the lengths of all chains against the row length decide
+// whether the design can be placed at all - the placer itself only says "Unable to find legal placement".
+void GowinImpl::report_dsp_chains() const
+{
+    dict<int, int> row_macros; // row Y -> number of DSP macros in the row
+    for (auto bel : ctx->getBels()) {
+        Loc loc = ctx->getBelLocation(bel);
+        if (loc.z == BelZ::DSP_0_Z || loc.z == BelZ::DSP_1_Z) {
+            ++row_macros[loc.y];
+        }
+    }
+    if (row_macros.empty()) {
+        return;
+    }
+    struct Chain
+    {
+        CellInfo *root;
+        int elements, macros, row;
+    };
+    std::vector<Chain> chains;
+    std::vector<CellInfo *> roots;
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (is_dsp(ci) && ci->cluster == ci->name) {
+            roots.push_back(ci);
+        }
+    }
+    std::sort(roots.begin(), roots.end(), [](CellInfo *a, CellInfo *b) { return a->name.index < b->name.index; });
+    int singles = 0;
+    for (CellInfo *root : roots) {
+        int elements = 1;
+        for (auto child : root->constr_children) {
+            if (child->type != id_DUMMY_CELL && !child->attrs.count(ctx->id("PADD_TO_MULT"))) {
+                ++elements;
+            }
+        }
+        if (elements < 2) {
+            ++singles;
+            continue;
+        }
+        // macros of the chain: from the first legal root bel
+        int macros = 0;
+        for (auto bel : ctx->getBels()) {
+            std::vector<std::pair<CellInfo *, BelId>> placement;
+            if (!isValidBelForCellType(root->type, bel) || !getClusterPlacement(root->cluster, bel, placement)) {
+                continue;
+            }
+            pool<std::tuple<int, int, int>> m;
+            for (auto &p : placement) {
+                Loc l = ctx->getBelLocation(p.second);
+                m.insert(std::make_tuple(l.x, l.y, gwu.get_dsp_macro(l.z)));
+            }
+            macros = int(m.size());
+            break;
+        }
+        int row = -1;
+        auto it = root->attrs.find(ctx->id("DSP_ROW"));
+        if (it != root->attrs.end()) {
+            row = it->second.is_string ? int(std::strtol(it->second.as_string().c_str(), nullptr, 0))
+                                       : int(it->second.as_int64());
+        }
+        chains.push_back(Chain{root, elements, macros, row});
+    }
+    if (chains.empty()) {
+        return;
+    }
+    std::vector<int> ys;
+    int total = 0;
+    for (auto &r : row_macros) {
+        ys.push_back(r.first);
+        total += r.second;
+    }
+    std::sort(ys.begin(), ys.end());
+    std::string rows_str;
+    for (int y : ys) {
+        rows_str += " Y=" + std::to_string(y) + ":" + std::to_string(row_macros.at(y)) + " macros";
+    }
+    log_info("DSP: %d rows (%s ), %d DSP chains, %d other DSP cells\n", int(ys.size()), rows_str.c_str() + 1,
+             int(chains.size()), singles);
+    int need = 0;
+    bool fits_row = true;
+    for (auto &ch : chains) {
+        log_info("  chain %s: %s, %d elements, %d macros%s\n", ctx->nameOf(ch.root), ch.root->type.c_str(ctx),
+                 ch.elements, ch.macros, ch.row >= 0 ? " (DSP_ROW set)" : "");
+        need += ch.macros;
+        if (ch.macros == 0) {
+            log_warning("DSP chain %s (%d elements) does not fit anywhere on this device.\n", ctx->nameOf(ch.root),
+                        ch.elements);
+            fits_row = false;
+        } else if (ch.macros > row_macros.at(ys.front()) && ch.macros > row_macros.at(ys.back())) {
+            fits_row = false;
+        }
+    }
+    log_info("  the chains need %d of %d DSP macros\n", need, total);
+    // can the chains be distributed over the rows (a chain stays in one row)? simple exact search
+    std::vector<int> order(chains.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        order[i] = int(i);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return chains[a].macros > chains[b].macros; });
+    std::vector<int> cap;
+    for (int y : ys) {
+        cap.push_back(row_macros.at(y));
+    }
+    long nodes = 0;
+    std::function<bool(size_t)> fit = [&](size_t k) -> bool {
+        if (k == order.size()) {
+            return true;
+        }
+        if (++nodes > 200000) {
+            return true; // give up silently, no claim
+        }
+        const Chain &ch = chains[order[k]];
+        for (size_t r = 0; r < cap.size(); ++r) {
+            if (ch.row >= 0 && ch.row != int(r) && ch.row != ys[r]) {
+                continue;
+            }
+            if (cap[r] < ch.macros) {
+                continue;
+            }
+            cap[r] -= ch.macros;
+            bool ok = fit(k + 1);
+            cap[r] += ch.macros;
+            if (ok) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (need > total) {
+        log_warning("The DSP chains need %d DSP macros, the device has only %d: the placer will fail.\n", need, total);
+    } else if (!fits_row || !fit(0)) {
+        log_warning("The DSP chains cannot be distributed over the DSP rows (a chain cannot leave its row, rows have "
+                    "room for %d macros each at most): the placer will fail.\n",
+                    row_macros.at(ys.front()));
+    } else if (total - need < 1 || need * 10 > total * 9) {
+        log_warning("The DSP chains use %d of %d DSP macros: the greedy placer may fail to find a place for all of "
+                    "them (a chain cannot leave its row and a placed chain is never moved).\n",
+                    need, total);
+    }
+}
+
+void GowinImpl::report_dsp_rows() const
+{
+    dict<int, int> row_total;
+    dict<std::tuple<int, int>, std::pair<int, int>> macro_use; // (y, x*2+macro) -> (chain cells, other cells)
+    for (auto bel : ctx->getBels()) {
+        Loc loc = ctx->getBelLocation(bel);
+        if (loc.z == BelZ::DSP_0_Z || loc.z == BelZ::DSP_1_Z) {
+            ++row_total[loc.y];
+        }
+    }
+    if (row_total.empty()) {
+        return;
+    }
+    dict<int, pool<std::tuple<int, int>>> row_used;
+    dict<int, pool<std::tuple<int, int>>> row_chain;
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (ci->bel == BelId() || !is_dsp(ci)) {
+            continue;
+        }
+        Loc l = ctx->getBelLocation(ci->bel);
+        auto key = std::make_tuple(l.x, int(gwu.get_dsp_macro_num(l.z)));
+        row_used[l.y].insert(key);
+        if (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->constr_children.size() > 1) {
+            row_chain[l.y].insert(key);
+        }
+    }
+    std::vector<int> ys;
+    for (auto &r : row_total) {
+        ys.push_back(r.first);
+    }
+    std::sort(ys.begin(), ys.end());
+    for (int y : ys) {
+        log_info("DSP row Y=%d: %d of %d macros used (%d by clusters with several cells)\n", y,
+                 int(row_used[y].size()), row_total.at(y), int(row_chain[y].size()));
+    }
+}
+
 void GowinImpl::prePlace()
 {
     place_constrained_hclk_cells();
@@ -1108,6 +1293,7 @@ void GowinImpl::prePlace()
             fast_logic_cell.at(loc.x, loc.y).resize(37);
         }
     }
+    report_dsp_chains();
     prepack_dsp_chains();
 }
 
@@ -1125,6 +1311,8 @@ void GowinImpl::postPlace()
         }
         log_break();
     }
+
+    report_dsp_rows();
 
     // adjust cell pin to bel pin mapping for DSP cells (CE, CLK and RESET pins)
     adjust_dsp_pin_mapping();
