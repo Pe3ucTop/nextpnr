@@ -121,6 +121,8 @@ struct GowinImpl : HimbaechelAPI
     // Log: DSP chains before placement (and whether they can fit the DSP rows at all), DSP rows after placement
     void report_dsp_chains() const;
     void report_dsp_rows() const;
+    // DSP cell or chain (cluster root): number of 18-bit halves (slots) of DSP macros it occupies, DUMMY cells included
+    int dsp_cluster_halves(const CellInfo *ci) const;
     void place_5a_hclks(void);
 
     // bel placement validation
@@ -927,7 +929,7 @@ void GowinImpl::prepack_dsp_chains()
         std::vector<std::vector<std::pair<CellInfo *, BelId>>> cand;
     };
     std::vector<Chain> chains;
-    int free_macros = 0, single_dsp = 0;
+    int free_macros = 0, single_dsp = 0, halves = 0; // halves: 18-bit DSP slots needed by all unplaced DSP cells
     for (auto bel : ctx->getBels()) {
         Loc loc = ctx->getBelLocation(bel);
         if ((loc.z == BelZ::DSP_0_Z || loc.z == BelZ::DSP_1_Z) && ctx->checkBelAvail(bel)) {
@@ -950,6 +952,14 @@ void GowinImpl::prepack_dsp_chains()
             roots.push_back(ci);
         } else {
             ++single_dsp;
+        }
+        halves += dsp_cluster_halves(ci);
+    }
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (is_dsp(ci) && ci->cluster == ClusterId() && ci->bel == BelId()) {
+            ++single_dsp;
+            halves += dsp_cluster_halves(ci);
         }
     }
     if (roots.empty()) {
@@ -994,7 +1004,8 @@ void GowinImpl::prepack_dsp_chains()
             if (!ok) {
                 continue;
             }
-            ch.macros = int(macros.size());
+            // macros of the chain: the fewest over its legal roots (a root in slot 1 can need one more)
+            ch.macros = ch.cand.empty() ? int(macros.size()) : std::min(ch.macros, int(macros.size()));
             ch.cand.push_back(placement);
         }
         if (ch.cand.empty()) {
@@ -1009,6 +1020,9 @@ void GowinImpl::prepack_dsp_chains()
         need += ch.macros;
         longest = std::max(longest, ch.macros);
     }
+    // the DSP cells that are not in a chain occupy macros too: at least half a macro per 18-bit slot (a free slot in
+    // the last macro of a chain can take a single cell)
+    need = std::max(need, (halves + 1) / 2);
     // a BEL attribute on the head of a chain is only honoured here: the placer binds the head and leaves the rest
     // of the cluster unplaced
     bool bel_constrained = false;
@@ -1031,7 +1045,8 @@ void GowinImpl::prepack_dsp_chains()
             return a.macros > b.macros;
         return a.cand.size() < b.cand.size();
     });
-    log_info("Pre-placing %d DSP chains (%d macros of %d free, longest chain %d macros, %d other DSP cells)\n",
+    log_info("Pre-placing %d DSP chains (all DSP cells need at least %d macros of %d free, longest chain %d macros, %d "
+             "other DSP cells)\n",
              int(chains.size()), need, free_macros, longest, single_dsp);
     long nodes = 0;
     const long node_limit = 2000000;
@@ -1119,8 +1134,16 @@ void GowinImpl::report_dsp_chains() const
         }
     }
     std::sort(roots.begin(), roots.end(), [](CellInfo *a, CellInfo *b) { return a->name.index < b->name.index; });
-    int singles = 0;
+    int singles = 0, halves = 0; // halves: 18-bit DSP slots needed by all DSP cells
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (is_dsp(ci) && ci->cluster == ClusterId()) {
+            ++singles;
+            halves += dsp_cluster_halves(ci);
+        }
+    }
     for (CellInfo *root : roots) {
+        halves += dsp_cluster_halves(root);
         int elements = 1;
         for (auto child : root->constr_children) {
             if (child->type != id_DUMMY_CELL && !child->attrs.count(ctx->id("PADD_TO_MULT"))) {
@@ -1184,7 +1207,9 @@ void GowinImpl::report_dsp_chains() const
             fits_row = false;
         }
     }
-    log_info("  the chains need %d of %d DSP macros\n", need, total);
+    // lower bound for all DSP cells: the chains, and half a macro per 18-bit slot of every DSP cell
+    int need_all = std::max(need, (halves + 1) / 2);
+    log_info("  the chains need %d of %d DSP macros, all DSP cells at least %d\n", need, total, need_all);
     // can the chains be distributed over the rows (a chain stays in one row)? simple exact search
     std::vector<int> order(chains.size());
     for (size_t i = 0; i < order.size(); ++i) {
@@ -1220,17 +1245,39 @@ void GowinImpl::report_dsp_chains() const
         }
         return false;
     };
-    if (need > total) {
-        log_warning("The DSP chains need %d DSP macros, the device has only %d: the placer will fail.\n", need, total);
+    if (need_all > total) {
+        log_warning("The DSP cells need at least %d DSP macros (chains: %d), the device has only %d: the placer will "
+                    "fail.\n",
+                    need_all, need, total);
     } else if (!fits_row || !fit(0)) {
         log_warning("The DSP chains cannot be distributed over the DSP rows (a chain cannot leave its row, rows have "
                     "room for %d macros each at most): the placer will fail.\n",
                     row_macros.at(ys.front()));
-    } else if (total - need < 1 || need * 10 > total * 9) {
-        log_warning("The DSP chains use %d of %d DSP macros: the greedy placer may fail to find a place for all of "
-                    "them (a chain cannot leave its row and a placed chain is never moved).\n",
-                    need, total);
+    } else if (total - need_all < 1 || need_all * 10 > total * 9) {
+        log_warning("The DSP cells use at least %d of %d DSP macros (chains: %d): the greedy placer may fail to find a "
+                    "place for all of them (a chain cannot leave its row).\n",
+                    need_all, total, need);
     }
+}
+
+int GowinImpl::dsp_cluster_halves(const CellInfo *ci) const
+{
+    if (ci->cluster == ClusterId()) {
+        return 1; // stand-alone 9/18-bit cell
+    }
+    for (auto bel : ctx->getBels()) {
+        std::vector<std::pair<CellInfo *, BelId>> placement;
+        if (!isValidBelForCellType(ci->type, bel) || !getClusterPlacement(ci->cluster, bel, placement)) {
+            continue;
+        }
+        pool<std::tuple<int, int, int>> halves;
+        for (auto &p : placement) {
+            Loc l = ctx->getBelLocation(p.second);
+            halves.insert(std::make_tuple(l.x, l.y, (l.z & 0x20) | gwu.get_dsp_18_idx(l.z)));
+        }
+        return int(halves.size());
+    }
+    return 2;
 }
 
 void GowinImpl::report_dsp_rows() const
