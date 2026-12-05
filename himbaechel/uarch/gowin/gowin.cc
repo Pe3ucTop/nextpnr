@@ -2139,6 +2139,9 @@ void GowinImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 
     cfg.placeAllAtOnce = true;
 
+    // Allow HeAP to rip up already legalised clusters (DSP chains) as a last resort
+    cfg.chainRipup = true;
+
     // Treat control and constants like IO buffers, because they have only one possible location
     cfg.ioBufTypes.insert(id_GOWIN_VCC);
     cfg.ioBufTypes.insert(id_GOWIN_GND);
