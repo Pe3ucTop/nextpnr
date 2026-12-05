@@ -57,11 +57,79 @@ void GowinPacker::pack_dsp(void)
     };
     dict<IdString, PaddPack> padd_packed;     // PADD18 name -> macro
     dict<IdString, std::set<int>> mult_c_used; // MULTADDALU name -> C bits in use
+    dict<IdString, int> mult_asel_padd;        // MULTADDALU name -> slots (bit mask) whose ASEL pin the PADD drives
     {
         NetInfo *vss = ctx->nets.at(ctx->id("$PACKER_GND")).get();
         NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC")).get();
         auto is_const_or_open = [&](NetInfo *n) { return n == nullptr || n == vss || n == vcc; };
         auto no_users = [&](NetInfo *n) { return n == nullptr || n->users.entries() == 0; };
+        // A PADD18 that is a member of an SO->SI / SBO->SBI chain can be packed too, if all its chain neighbours are
+        // packed and sit in the next/previous PADD position (slot 0 -> slot 1 of the same macro -> slot 0 of the macro
+        // whose MULTADDALU18X18 is the CASO->CASI successor). The PADD->MULT path inside the macro is the same one the
+        // stand-alone PADD18 uses ("multiply by C = 1"), together with SI/SBI/SO/SBO, so the macro can do both.
+        struct Cand
+        {
+            CellInfo *m;
+            int idx;
+            bool asel_si;
+        };
+        dict<IdString, Cand> cand;
+        // the cell that drives all bits of the bus <in> of c through the port <out>[i]; state 0: none (constant or
+        // open), 1: a cell, 2: anything else
+        auto bus_src = [&](CellInfo *c, const char *in, const char *out, CellInfo *&src) {
+            src = nullptr;
+            int state = -1;
+            for (int i = 0; i < 18; ++i) {
+                NetInfo *n = c->getPort(ctx->idf("%s[%d]", in, i));
+                int s = is_const_or_open(n) || n->driver.cell == nullptr ? 0 : 1;
+                if (s == 1 && (n->driver.port != ctx->idf("%s[%d]", out, i) || (src && src != n->driver.cell))) {
+                    return 2;
+                }
+                if (s == 1) {
+                    src = n->driver.cell;
+                }
+                if (state >= 0 && state != s) {
+                    return 2;
+                }
+                state = s;
+            }
+            return state;
+        };
+        // DSP users of the bus <out> of c; false if a DSP user is not <in>[i] of a PADD18 (fabric users are dropped
+        // later anyway)
+        auto bus_dsts = [&](CellInfo *c, const char *out, const char *in, pool<IdString> &dsts) {
+            for (int i = 0; i < 18; ++i) {
+                NetInfo *n = c->getPort(ctx->idf("%s[%d]", out, i));
+                if (n == nullptr) {
+                    continue;
+                }
+                for (auto &u : n->users) {
+                    if (!is_dsp(u.cell)) {
+                        continue;
+                    }
+                    if (u.cell->type != id_PADD18 || u.port != ctx->idf("%s[%d]", in, i)) {
+                        return false;
+                    }
+                    dsts.insert(u.cell->name);
+                }
+            }
+            return true;
+        };
+        auto caso_next = [&](CellInfo *m) -> CellInfo * {
+            NetInfo *n = m->getPort(ctx->id("CASO[0]"));
+            if (n == nullptr || n->users.entries() != 1) {
+                return nullptr;
+            }
+            auto &u = *n->users.begin();
+            return (u.cell->type == id_MULTADDALU18X18 && u.port == ctx->id("CASI[0]")) ? u.cell : nullptr;
+        };
+        // b is the PADD position right after a (same macro slot 0 -> 1, slot 1 -> slot 0 of the CASO successor)
+        auto follows = [&](const Cand &a, const Cand &b) {
+            if (a.idx == 0) {
+                return b.idx == 1 && a.m == b.m;
+            }
+            return b.idx == 0 && caso_next(a.m) == b.m;
+        };
         for (auto &cell : ctx->cells) {
             CellInfo *m = cell.second.get();
             if (m->type != id_MULTADDALU18X18) {
@@ -85,43 +153,111 @@ void GowinPacker::pack_dsp(void)
                         ok = false;
                     }
                 }
-                if (!ok || p == nullptr || padd_packed.count(p->name)) {
+                if (!ok || p == nullptr || cand.count(p->name)) {
                     continue;
                 }
-                // the PADD must not use any shift chain and ASEL must be 0 (UG287 5.3)
-                if (!is_const_or_open(p->getPort(id_ASEL)) || p->getPort(id_ASEL) == vcc) {
+                // ASEL of the PADD: 0, or 1 when SI comes from a packed PADD18 (checked below); no dynamic ASEL
+                if (!is_const_or_open(p->getPort(id_ASEL))) {
                     continue;
                 }
-                for (int i = 0; i < 18 && ok; ++i) {
-                    ok = is_const_or_open(p->getPort(ctx->idf("SI[%d]", i))) &&
-                         is_const_or_open(p->getPort(ctx->idf("SBI[%d]", i))) &&
-                         no_users(p->getPort(ctx->idf("SO[%d]", i))) && no_users(p->getPort(ctx->idf("SBO[%d]", i)));
-                }
-                // the multiplier must not take its A operand from the shift chain either
-                NetInfo *asel = m->getPort(ctx->idf("ASEL[%d]", idx));
-                if (!ok || (asel != nullptr && asel != vss)) {
-                    continue;
-                }
-                if (ctx->verbose) {
-                    log_info(" pack PADD18 %s into the macro of %s (slot %d)\n", ctx->nameOf(p), ctx->nameOf(m), idx);
-                }
-                // internal PADD->MULT connection
+                bool chained = false;
                 for (int i = 0; i < 18; ++i) {
-                    m->disconnectPort(ctx->idf("A%d[%d]", idx, i));
-                    p->disconnectPort(ctx->idf("DOUT[%d]", i));
-                    // multiplier B operand -> C bus
-                    IdString bport = ctx->idf("B%d[%d]", idx, i);
-                    IdString cport = ctx->idf("C[%d]", i + 27 * idx);
-                    NetInfo *bn = m->getPort(bport);
-                    m->disconnectPort(bport);
-                    m->disconnectPort(cport);
-                    if (bn != nullptr) {
-                        m->connectPort(cport, bn);
-                    }
-                    mult_c_used[m->name].insert(i + 27 * idx);
+                    chained |= !is_const_or_open(p->getPort(ctx->idf("SI[%d]", i))) ||
+                               !is_const_or_open(p->getPort(ctx->idf("SBI[%d]", i))) ||
+                               !no_users(p->getPort(ctx->idf("SO[%d]", i))) ||
+                               !no_users(p->getPort(ctx->idf("SBO[%d]", i)));
                 }
-                padd_packed[p->name] = PaddPack{m->name, idx};
+                // the multiplier must not take its A or B operand from the shift chain either
+                NetInfo *asel = m->getPort(ctx->idf("ASEL[%d]", idx));
+                NetInfo *bsel = m->getPort(ctx->idf("BSEL[%d]", idx));
+                if ((asel != nullptr && asel != vss) || (bsel != nullptr && bsel != vss)) {
+                    continue;
+                }
+                // SOREG=1 only in slot 1 (single REGSD per macro, UG287 5.2)
+                if (idx == 0 && p->params.count(id_SOREG) && p->params.at(id_SOREG).as_int64() == 1) {
+                    continue;
+                }
+                if (chained) {
+                    // SO->SI and SOA->SIA share the wires (UG287 5.2): no MULT shift chain in this macro
+                    for (int i = 0; i < 18 && ok; ++i) {
+                        ok = is_const_or_open(m->getPort(ctx->idf("SIA[%d]", i))) &&
+                             is_const_or_open(m->getPort(ctx->idf("SIB[%d]", i))) &&
+                             no_users(m->getPort(ctx->idf("SOA[%d]", i))) &&
+                             no_users(m->getPort(ctx->idf("SOB[%d]", i)));
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                }
+                cand[p->name] = Cand{m, idx, p->getPort(id_ASEL) == vcc};
             }
+        }
+        // drop candidates whose chain neighbours are not packed in the right positions, until nothing changes
+        for (bool changed = true; changed;) {
+            changed = false;
+            std::vector<IdString> drop;
+            for (auto &c : cand) {
+                CellInfo *p = ctx->cells.at(c.first).get();
+                CellInfo *q;
+                bool ok = true;
+                int s = bus_src(p, "SI", "SO", q);
+                if (s == 2 || (s == 0 && c.second.asel_si) ||
+                    (s == 1 && (!cand.count(q->name) || !follows(cand.at(q->name), c.second)))) {
+                    ok = false;
+                }
+                s = bus_src(p, "SBI", "SBO", q);
+                if (s == 2 || (s == 1 && (!cand.count(q->name) || !follows(c.second, cand.at(q->name))))) {
+                    ok = false;
+                }
+                pool<IdString> dsts;
+                if (!bus_dsts(p, "SO", "SI", dsts) || !bus_dsts(p, "SBO", "SBI", dsts)) {
+                    ok = false;
+                }
+                for (auto &d : dsts) {
+                    ok &= cand.count(d) != 0;
+                }
+                if (!ok) {
+                    drop.push_back(c.first);
+                }
+            }
+            for (auto &n : drop) {
+                cand.erase(n);
+                changed = true;
+            }
+        }
+        for (auto &c : cand) {
+            CellInfo *p = ctx->cells.at(c.first).get();
+            CellInfo *m = c.second.m;
+            int idx = c.second.idx;
+            if (ctx->verbose) {
+                log_info(" pack PADD18 %s into the macro of %s (slot %d)\n", ctx->nameOf(p), ctx->nameOf(m), idx);
+            }
+            // internal PADD->MULT connection
+            for (int i = 0; i < 18; ++i) {
+                m->disconnectPort(ctx->idf("A%d[%d]", idx, i));
+                p->disconnectPort(ctx->idf("DOUT[%d]", i));
+                // multiplier B operand -> C bus
+                IdString bport = ctx->idf("B%d[%d]", idx, i);
+                IdString cport = ctx->idf("C[%d]", i + 27 * idx);
+                NetInfo *bn = m->getPort(bport);
+                m->disconnectPort(bport);
+                m->disconnectPort(cport);
+                if (bn != nullptr) {
+                    m->connectPort(cport, bn);
+                }
+                mult_c_used[m->name].insert(i + 27 * idx);
+            }
+            // PADD and MULT share the ASEL pin (UG287 5.3). With ASEL=1 (SI) the PADD drives it; the multiplier keeps
+            // its A operand from the pre-adder (AIRMUX0; its own ASEL is left unconnected, so no AIRMUX1 fuse),
+            // exactly as for a stand-alone PADD18 in a shift chain.
+            if (c.second.asel_si) {
+                m->disconnectPort(ctx->idf("ASEL[%d]", idx));
+                mult_asel_padd[m->name] |= 1 << idx;
+            }
+            padd_packed[p->name] = PaddPack{m->name, idx};
+        }
+        if (!cand.empty()) {
+            log_info("Packed %d PADD18 into the macro of the MULTADDALU18X18 they feed.\n", int(cand.size()));
         }
     }
 
@@ -902,6 +1038,15 @@ void GowinPacker::pack_dsp(void)
 
             pass_net_type(ci, id_ASEL0);
             pass_net_type(ci, id_ASEL1);
+            if (mult_asel_padd.count(ci->name)) {
+                // the pin belongs to the packed PADD18 (SI); the multiplier itself takes A from the pre-adder
+                // (no SIA selection, no AIRMUX1 fuse)
+                for (int i = 0; i < 2; ++i) {
+                    if (mult_asel_padd.at(ci->name) & (1 << i)) {
+                        ci->setAttr(ctx->idf("NET_ASEL%d", i), std::string("GND"));
+                    }
+                }
+            }
             pass_net_type(ci, id_BSEL0);
             pass_net_type(ci, id_BSEL1);
             pass_net_type(ci, id_ACCLOAD);
