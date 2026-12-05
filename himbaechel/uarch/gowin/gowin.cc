@@ -114,6 +114,9 @@ struct GowinImpl : HimbaechelAPI
     // Place explicityl constrained or implicitly constrained (by IOLOGIC) CLKDIV and CLKDIV2 cells
     // to avoid routing conflicts and maximize utilization
     void place_constrained_hclk_cells();
+
+    // Deterministic placement of the DSP chains (see prepack_dsp_chains())
+    void prepack_dsp_chains();
     void place_5a_hclks(void);
 
     // bel placement validation
@@ -149,6 +152,9 @@ po::options_description GowinImpl::getUArchOptions()
     specific.add_options()("disable_gp_clock_routing", "disable clock network routing from GP pins");
     specific.add_options()("sspi_as_gpio", "use SSPI pins as GPIO");
     specific.add_options()("i2c_as_gpio", "use I2C pins as GPIO");
+    specific.add_options()("dsp-prepack", po::value<std::string>(),
+                           "place the DSP chains before the placer: auto (default, only if the DSP macros are nearly "
+                           "full), on, off");
     return specific;
 }
 
@@ -889,6 +895,197 @@ void GowinImpl::place_constrained_hclk_cells()
     }
 }
 
+// The chain of a DSP cluster (SO->SI, SBO->SBI, SOA->SIA, CASO->CASI) is hard wired: it runs along one DSP row and
+// occupies consecutive macros. The placer places the clusters one by one at the first legal place near the analytic
+// solution and never moves a placed cluster again (ripping up clusters is switched off). If the chains nearly fill the
+// DSP rows, a chain that lands in the middle of a row (or in the second macro of a block) leaves holes that are too
+// short for the next chain, and the placer then loops until its attempt limit ("Unable to find legal placement").
+// Here the chains are placed first, by a depth first search over all legal root bels (longest chain first, rows
+// from the first, within a row from the left), checking every placement with the normal validity rules.
+// Mode (--vopt dsp-prepack=): off, on, auto (default): only when the free macros are fewer than the macros of
+// the longest chain. A root cell with a BEL attribute or a DSP_ROW attribute restricts the candidates.
+void GowinImpl::prepack_dsp_chains()
+{
+    std::string mode = "auto";
+    if (ctx->args.options.count("dsp-prepack")) {
+        mode = ctx->args.options["dsp-prepack"].as<std::string>();
+    }
+    if (mode == "off") {
+        return;
+    }
+    if (mode != "on" && mode != "auto") {
+        log_error("--vopt dsp-prepack: unknown mode '%s' (auto, on, off)\n", mode.c_str());
+    }
+    struct Chain
+    {
+        CellInfo *root;
+        int macros = 0;
+        std::vector<std::vector<std::pair<CellInfo *, BelId>>> cand;
+    };
+    std::vector<Chain> chains;
+    int free_macros = 0, single_dsp = 0;
+    for (auto bel : ctx->getBels()) {
+        Loc loc = ctx->getBelLocation(bel);
+        if ((loc.z == BelZ::DSP_0_Z || loc.z == BelZ::DSP_1_Z) && ctx->checkBelAvail(bel)) {
+            ++free_macros;
+        }
+    }
+    std::vector<CellInfo *> roots;
+    for (auto &c : ctx->cells) {
+        CellInfo *ci = c.second.get();
+        if (!is_dsp(ci) || ci->cluster != ci->name || ci->bel != BelId()) {
+            continue;
+        }
+        int real = 1;
+        for (auto child : ci->constr_children) {
+            if (child->type != id_DUMMY_CELL && !child->attrs.count(ctx->id("PADD_TO_MULT"))) {
+                ++real;
+            }
+        }
+        if (real >= 2) {
+            roots.push_back(ci);
+        } else {
+            ++single_dsp;
+        }
+    }
+    if (roots.empty()) {
+        return;
+    }
+    std::sort(roots.begin(), roots.end(), [](CellInfo *a, CellInfo *b) { return a->name.index < b->name.index; });
+    IdString id_bel = ctx->id("BEL");
+    for (CellInfo *root : roots) {
+        Chain ch;
+        ch.root = root;
+        std::vector<BelId> root_bels;
+        if (root->attrs.count(id_bel)) {
+            BelId b = ctx->getBelByNameStr(root->attrs.at(id_bel).as_string());
+            if (b == BelId()) {
+                log_error("No Bel named '%s' located for this chip (processing BEL attribute on '%s')\n",
+                          root->attrs.at(id_bel).as_string().c_str(), ctx->nameOf(root));
+            }
+            root_bels.push_back(b);
+        } else {
+            for (auto bel : ctx->getBels()) {
+                if (isValidBelForCellType(root->type, bel) && ctx->checkBelAvail(bel)) {
+                    root_bels.push_back(bel);
+                }
+            }
+        }
+        for (BelId rb : root_bels) {
+            std::vector<std::pair<CellInfo *, BelId>> placement;
+            if (!getClusterPlacement(root->cluster, rb, placement)) {
+                continue;
+            }
+            pool<BelId> seen;
+            bool ok = true;
+            pool<std::tuple<int, int, int>> macros;
+            for (auto &p : placement) {
+                if (!seen.insert(p.second).second || !ctx->checkBelAvail(p.second)) {
+                    ok = false;
+                    break;
+                }
+                Loc l = ctx->getBelLocation(p.second);
+                macros.insert(std::make_tuple(l.x, l.y, gwu.get_dsp_macro(l.z)));
+            }
+            if (!ok) {
+                continue;
+            }
+            ch.macros = int(macros.size());
+            ch.cand.push_back(placement);
+        }
+        if (ch.cand.empty()) {
+            log_warning("DSP chain headed by %s (%d cells) has no legal place on this device.\n", ctx->nameOf(root),
+                        int(root->constr_children.size() + 1));
+            return; // the placer reports it
+        }
+        chains.push_back(std::move(ch));
+    }
+    int need = 0, longest = 0;
+    for (auto &ch : chains) {
+        need += ch.macros;
+        longest = std::max(longest, ch.macros);
+    }
+    // a BEL attribute on the head of a chain is only honoured here: the placer binds the head and leaves the rest
+    // of the cluster unplaced
+    bool bel_constrained = false;
+    for (auto &ch : chains) {
+        bel_constrained |= ch.root->attrs.count(id_bel) != 0;
+    }
+    if (mode == "auto" && !bel_constrained && free_macros - need >= longest) {
+        return;
+    }
+    // candidates: rows from the first, within a row from the left, lowest z first
+    for (auto &ch : chains) {
+        std::stable_sort(ch.cand.begin(), ch.cand.end(), [&](const auto &a, const auto &b) {
+            Loc la = ctx->getBelLocation(a.front().second), lb = ctx->getBelLocation(b.front().second);
+            return std::make_tuple(la.y, la.x, la.z) < std::make_tuple(lb.y, lb.x, lb.z);
+        });
+    }
+    // longest chains first, then fewer candidates (rows pinned by DSP_ROW / BEL), then by name
+    std::stable_sort(chains.begin(), chains.end(), [](const Chain &a, const Chain &b) {
+        if (a.macros != b.macros)
+            return a.macros > b.macros;
+        return a.cand.size() < b.cand.size();
+    });
+    log_info("Pre-placing %d DSP chains (%d macros of %d free, longest chain %d macros, %d other DSP cells)\n",
+             int(chains.size()), need, free_macros, longest, single_dsp);
+    long nodes = 0;
+    const long node_limit = 2000000;
+    std::function<bool(size_t)> dfs = [&](size_t k) -> bool {
+        if (k == chains.size()) {
+            return true;
+        }
+        for (auto &cand : chains[k].cand) {
+            if (++nodes > node_limit) {
+                return false;
+            }
+            bool avail = true;
+            for (auto &p : cand) {
+                if (!ctx->checkBelAvail(p.second)) {
+                    avail = false;
+                    break;
+                }
+            }
+            if (!avail) {
+                continue;
+            }
+            for (auto &p : cand) {
+                ctx->bindBel(p.second, p.first, STRENGTH_USER);
+            }
+            bool ok = true;
+            for (auto &p : cand) {
+                if (!ctx->isBelLocationValid(p.second)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && dfs(k + 1)) {
+                return true;
+            }
+            for (auto &p : cand) {
+                ctx->unbindBel(p.second);
+            }
+            if (nodes > node_limit) {
+                return false;
+            }
+        }
+        return false;
+    };
+    if (!dfs(0)) {
+        log_warning("DSP chain pre-placement found no solution (%ld candidates tried); the placer will try on its "
+                    "own.\n",
+                    nodes);
+        return;
+    }
+    for (auto &ch : chains) {
+        if (ch.root->attrs.count(id_bel)) {
+            ch.root->unsetAttr(id_bel); // the placer must not bind it a second time
+        }
+        Loc l = ctx->getBelLocation(ch.root->bel);
+        log_info("  DSP chain %s: %d macros, row Y=%d, first macro X=%d\n", ctx->nameOf(ch.root), ch.macros, l.y, l.x);
+    }
+}
+
 void GowinImpl::prePlace()
 {
     place_constrained_hclk_cells();
@@ -911,6 +1108,7 @@ void GowinImpl::prePlace()
             fast_logic_cell.at(loc.x, loc.y).resize(37);
         }
     }
+    prepack_dsp_chains();
 }
 
 void GowinImpl::postPlace()
